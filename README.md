@@ -1,291 +1,191 @@
 # NanoTSDB
 
-A JVM-based Time Series Storage Engine focused on predictable write performance and bounded tail latency.
+A zero-dependency, JVM-based **Time-Series Storage Engine** engineered for **predictable write performance, crash consistency, and bounded tail latency (P99.9)**.
 
-## 📌 Motivation
+> **Engineering Thesis:** Explore how far deterministic, low-latency storage design can be pushed on Java 21 without hiding behind frameworks—by being explicit about memory layout (heap vs. off-heap), single-writer serialization, atomic manifest commits, safe `mmap` lifecycles, and compaction I/O isolation.
 
-Modern time-series workloads are write-heavy, latency-sensitive, and often run in regulated environments where predictability matters more than raw throughput.
+---
 
-Most LSM-based databases optimize for ingestion speed but suffer from:
+## Motivation
 
-- Unpredictable P99 latency spikes during compaction
-- GC pauses due to heap-heavy write paths
-- Read performance degradation during background maintenance
+Modern time-series workloads are write-heavy and tail-latency sensitive. Conventional LSM-tree engines optimize for peak ingestion throughput while silently sacrificing determinism:
 
-NanoTSDB is an experiment to explore how far we can push predictable, low-latency storage design on the JVM by being explicit about:
+- **Unpredictable P99.9 write stalls** caused by unthrottled background compaction saturating disk I/O and OS dirty page caches.
+- **GC pause amplification** from object-heavy write paths colliding with full memtables.
+- **Hidden durability & safety hazards** in naive LSM implementations (torn writes, single-WAL async flush races, or unsafe eager `mmap` unmapping under concurrent reads).
 
-- Memory placement (heap vs off-heap)
-- Write serialization via single-writer principle
-- Compaction isolation from foreground traffic
-- Crash consistency via WAL with CRC32 integrity
+NanoTSDB treats the JVM as a systems runtime to be reasoned about directly—zero runtime dependencies, explicit allocation budgets, and verifiable failure-mode invariants.
 
-## 🎯 Design Goals
+---
 
-- Deterministic write path (bounded latency)
-- Crash-safe ingestion via Write-Ahead Log
-- GC-aware memory layout (heap + off-heap memtable variants)
-- Single-writer principle — minimal concurrency, maximum predictability
-- Simple storage primitives over features
+## Design Goals & Non-Goals
 
-### Non-goals
+### Goals
+- **Deterministic Write Path:** Single-writer serialization with bounded queues, group-commit WAL batching, and explicit backpressure.
+- **Provable Crash Consistency:** Segmented WAL with CRC32C framing, monotonic sequence numbers (`seqNo`), and atomic `MANIFEST` commits.
+- **GC-Aware Memory Layout:** Pluggable `MemTable` variants (`OnHeapMemTable` vs. true off-heap `ArenaOffHeapMemTable`) for controlled GC benchmarking.
+- **Compaction Isolation:** Background flush and Time-Window Compaction (TWCS) decoupled from foreground reads/writes via I/O rate limiting.
+- **Zero Runtime Dependencies:** Pure Java 21 (`NIO`, `FileChannel`, `mmap` / FFM). Benchmarks (`JMH`, `HdrHistogram`) and tests (`JUnit 5`) remain strictly outside runtime scope.
 
-- SQL query engine
-- Distributed consensus
-- High-level analytics
-- UI / dashboards
+### Non-Goals
+- Distributed consensus, replication, or sharding.
+- SQL / PromQL query planners or high-cardinality inverted tag indexes.
+- Dashboards, UIs, or ad-hoc analytics.
 
-## 🧠 High-Level Architecture
+---
 
-```
-                    ┌─────────────────┐
-                    │   TCP Server    │
-                    │  (line protocol)│
-                    └────────┬────────┘
-                             │
-                    ┌────────▼────────┐
-                    │ WriteProcessor  │
-                    │ (single-writer  │
-                    │    queue)       │
-                    └────────┬────────┘
-                             │
-              ┌──────────────▼──────────────┐
-              │       NanoDB Engine          │
-              │                              │
-              │  ┌─────────┐  ┌───────────┐ │
-              │  │   WAL   │  │  Active    │ │
-              │  │(append- │──▶ Memtable  │ │
-              │  │  only)  │  │(mutable)  │ │
-              │  └─────────┘  └─────┬─────┘ │
-              │                     │freeze  │
-              │               ┌─────▼─────┐ │
-              │               │ Immutable  │ │
-              │               │ Memtable   │ │
-              │               └─────┬─────┘ │
-              │                     │flush   │
-              │  ┌──────────────────▼──────┐ │
-              │  │     SSTable (disk)      │ │
-              │  │  [data][index][bloom]   │ │
-              │  │  [footer + magic]       │ │
-              │  └──────────┬──────────────┘ │
-              │             │                │
-              │  ┌──────────▼──────────────┐ │
-              │  │   Compaction Worker     │ │
-              │  │  (size-tiered, async)   │ │
-              │  └─────────────────────────┘ │
-              └──────────────────────────────┘
-```
+## Architecture Overview
 
-Each stage is explicitly isolated to avoid tail-latency amplification.
+### Data Flow (End-to-End Lifecycle)
+1. **TCP Ingress (`ServerSocketChannel` + `Selector`):** Non-blocking line-protocol parser that routes mutations into a bounded ingress queue and dispatches read/scan operations off the selector loop.
+2. **Single-Writer Serialization (`WriteProcessor`):** One dedicated thread drains incoming writes sequentially—eliminating write locks and enabling WAL group commits.
+3. **Segmented WAL (`wal-{genId}.log`):** Append-only binary log with per-record checksums and configurable `fsync` policies (`EVERY_WRITE` / `PERIODIC` / `NONE`).
+4. **Active & Immutable MemTables:** Sorted in-memory structures rotated atomically via `AtomicReference` CAS swap upon hitting `memtableMaxBytes`.
+5. **Background Flush Worker:** Serializes frozen memtables into immutable on-disk SSTables (`.sst.tmp` -> `fsync` -> `ATOMIC_MOVE` -> `MANIFEST` commit) before retiring the old WAL segment.
+6. **Versioned SSTables (`VersionSet` + `MANIFEST`):** Readers pin an immutable `Version` snapshot with reference counting so compaction never unmaps an active `MappedByteBuffer`.
+7. **Isolated Compaction Worker:** Runs asynchronously (Size-Tiered / Time-Window Compaction) with K-way merge, `seqNo`-ordered deduplication, and paced disk I/O.
 
-## 🧱 Core Components
+---
 
-### 1️⃣ Write-Ahead Log (WAL)
+## Core Storage Primitives
 
-- Append-only log with configurable fsync policy (`EVERY_WRITE` / `BATCH` / `NONE`)
-- CRC32 checksums per entry for data integrity
-- Sequence numbers for idempotent replay
-- Guarantees durability before memtable mutation
-- Truncation after successful SSTable flush
+| Component | Current Baseline (`v1.0`) | Target Hardening (`v2.0`) |
+| :--- | :--- | :--- |
+| **WAL** | Append-only `FileChannel`, CRC32, `seqNo`, configurable `fsync`, replay & truncation | 1:1 segmented WAL per memtable generation, pre-allocated segments, group-commit batching, CRC32C |
+| **MemTable** | `OnHeapMemTable` (`ConcurrentSkipListMap`) + `OffHeapMemTable` (`DirectByteBuffer` values) | True zero-heap-allocation `ArenaOffHeapMemTable` (pooled off-heap slabs + offset SkipList) |
+| **Metadata & Recovery** | Directory scan for `.sst` files + WAL tail replay | Append-only `MANIFEST` + atomic `CURRENT` swap + `dir.fsync()` + `RefCountedSSTable` (`VersionSet`) |
+| **SSTable Format** | `[data][sparse index][bloom][footer + magic "NTSD"]`, `mmap` reads | 4–16 KB compressed blocks (Delta-of-Delta + Gorilla XOR), per-block CRC32C, `[minTs, maxTs]` + `seriesId` Bloom pruning |
+| **Compaction** | Async Size-Tiered Compaction (STCS), K-way `PriorityQueue` merge | Pluggable `CompactionStrategy` adding **TWCS**, `O(1)` TTL expiry, and token-bucket `IoRateLimiter` |
+| **Backpressure** | Single-writer queue decoupling | Bounded pre-allocated ring buffer + `maxImmutableMemtables` cap + `ERR_BACKPRESSURE` signaling |
+| **Observability** | Lock-free `LongAdder` counters (throughput, hit/miss, bloom, flush/compaction stats) | Open-loop `HdrHistogram` latency CDFs (P50–P99.99) + write amplification & compaction stall metrics |
 
-**Design choices:**
-- Single writer thread owns the WAL — no concurrent append contention
-- Sequential disk writes via `FileChannel`
-- Length-prefixed binary encoding with corruption detection on replay
+---
 
-### 2️⃣ Memtable
+## Concurrency & Safety Model
 
-- In-memory sorted structure backed by `ConcurrentSkipListMap`
-- Two implementations behind the `MemTable` interface:
-  - **OnHeapMemTable** — simpler, GC-visible, uses `AtomicLong` estimated size tracking
-  - **OffHeapMemTable** — `DirectByteBuffer`-backed, lower GC pressure, on-heap index pointing to off-heap data
-- Freeze-on-threshold triggers background flush to SSTable
-- Memtable rotation via `AtomicReference` CAS swap — lock-free for readers
+- **Single-Writer Principle:** All WAL appends, sequence number assignments, and active memtable mutations run on one thread—zero mutex contention on the hot write path.
+- **Lock-Free Read Path:** Concurrent readers inspect the active memtable, immutable memtable queue, and pinned SSTable `Version` snapshots without blocking writers.
+- **Canonical Ordering & Deduplication:** Entries sort by `(seriesId ASC, timestamp ASC, seqNo DESC)`. Duplicate `(seriesId, timestamp)` writes resolve deterministically by highest `seqNo`.
+- **Safe `mmap` Lifecycle (`v2.0`):** Every `READ`/`SCAN` pins the current `Version` (`retain()` / `release()`). Obsolete SSTables are unmapped and unlinked strictly when `refCount == 0`, preventing native JVM `SIGSEGV` crashes.
 
-**Trade-offs:**
-- Heap: simpler code, GC pressure scales with data volume
-- Off-heap: near-zero GC impact, but risk of OS page faults and more complex memory management
+---
 
-### 3️⃣ SSTable
+## Wire Protocol
 
-- Immutable on-disk sorted table with custom binary format
-- Memory-mapped reads (`mmap` via `MappedByteBuffer`)
-- File layout: `[data block][sparse index block][bloom filter block][footer]`
-- Footer contains: `indexOffset(8) | bloomOffset(8) | entryCount(4) | magic(4)` — magic = `0x4E545344` ("NTSD")
-- Sparse index (sampled every N entries) narrows the mmap scan window via binary search
-- Bloom filter (FNV-1a + double-hashing) for fast negative lookups
+NanoTSDB exposes a lightweight TCP line protocol on port `9091`:
 
-**Why mmap?**
-- Zero-copy reads — data goes directly from page cache to application
-- OS page cache handles eviction automatically
-- Lower syscall overhead compared to `pread()`
-
-### 4️⃣ Compaction
-
-- Size-tiered compaction strategy (STCS)
-- Groups SSTables by similar file sizes, merges when bucket exceeds threshold
-- K-way merge using `PriorityQueue` over `SSTableScanner` iterators
-- Duplicate resolution: latest timestamp wins
-- Runs asynchronously on a `ScheduledExecutorService`
-- Read isolation: old SSTables remain open until compaction completes, then atomically swapped
-
-**Key focus:**
-- Prevent compaction from blocking reads or writes
-- Configurable via `compactionMinTables` and `compactionSizeRatio` in EngineConfig
-
-### 5️⃣ TCP Ingestion Server
-
-- Non-blocking NIO server using `ServerSocketChannel` + `Selector`
-- Simple line protocol for writes, reads, and range scans
-- Routes all mutations through the `WriteProcessor` queue
-
-```
-Protocol:
-  WRITE <seriesId> <timestamp> <value>\n
-  READ <seriesId> <timestamp>\n
-  SCAN <seriesId> <from> <to>\n
+```text
+WRITE <seriesId> <timestamp_ms> <value>\n
+READ  <seriesId> <timestamp_ms>\n
+SCAN  <seriesId> <from_ms> <to_ms>\n
 ```
 
-### 6️⃣ Observability
+Planned `v2.0` operational commands: `FLUSH`, `STATS`, `HEALTH`.
 
-- Lock-free counters via `LongAdder`
-- Tracked metrics: write throughput, read hit/miss ratio, bloom filter effectiveness, flush count/duration, compaction count/duration, memtable size, SSTable count
+---
 
-## 🔁 Write Path (Step-by-Step)
+## Quick Start
 
-1. Client sends write over TCP (or direct API call)
-2. `WriteProcessor` accepts into single-writer queue
-3. Writer thread drains queue, for each entry:
-   - Append to WAL with CRC32 checksum
-   - Fsync based on configured policy
-   - Mutation applied to active memtable
-4. When memtable exceeds size threshold:
-   - Freeze active memtable
-   - CAS-swap new active memtable via `AtomicReference`
-   - Submit flush task to background executor
-5. Flush task:
-   - Snapshot frozen memtable → sorted `List<DataPoint>`
-   - Write to SSTable via `SSTableWriter` (builds bloom filter + sparse index)
-   - Register new SSTable with engine
-   - Truncate WAL
+### Prerequisites
+- Java 21 (LTS)
+- Maven 3.9+
 
-## 🔍 Read Path
-
-1. Check active memtable (most recent data)
-2. Check immutable memtables (pending flush, newest first)
-3. For each SSTable (newest first):
-   - Bloom filter → skip if key definitely absent
-   - Sparse index → binary search to narrow scan window
-   - Sequential scan within narrowed mmap window
-4. Return first non-null result (point read) or merge results across levels (range scan)
-
-## 💥 Crash Recovery
-
-On restart:
-1. **Discover SSTables** — scan segments directory for `.sst` files, open scanners
-2. **Replay WAL** — deserialize entries, verify CRC32 checksums, skip corrupt tail
-3. **Rebuild memtable** — apply replayed entries to fresh memtable
-4. **Resume ingestion** — engine ready to accept new writes
-
-No partial writes, no silent corruption. Corrupt WAL entries are detected and replay stops at the corruption boundary.
-
-## ⚙️ Concurrency Model
-
-- **Single-writer principle**: all mutations flow through one thread via `WriteProcessor` queue
-- **Lock-free read path**: readers access memtable (`ConcurrentSkipListMap`) and SSTables (mmap) without locks
-- **CAS-based memtable rotation**: `AtomicReference.compareAndSet()` swaps active memtable pointer
-- **Background flush**: single-thread executor, isolated from write path
-- **Background compaction**: scheduled executor, isolated from both reads and writes
-- **Copy-on-write SSTable list**: readers always see a consistent snapshot
-
-Fewer threads, fewer surprises.
-
-## 🧠 JVM & Memory Considerations
-
-- GC tuning experiments (G1, ZGC) — measure pause impact on write latency
-- Heap sizing vs mmap reliance trade-offs
-- Off-heap `DirectByteBuffer` for memtable to reduce GC scanning
-- Eager mmap cleanup to avoid GC-delayed `MappedByteBuffer` unmap
-- `LongAdder` over `AtomicLong` for contended counters
-- `ConcurrentSkipListMap` chosen over `TreeMap` + locks for better concurrent read throughput
-
-This project treats the JVM as a runtime to be reasoned about, not abstracted away.
-
-## 🧪 Benchmarks & Metrics
-
-NanoTSDB focuses on observability over leaderboard scores.
-
-**Measured via JMH:**
-- Single write latency (P50 / P99)
-- Batch write throughput (writes/sec)
-- Point read latency (memtable vs SSTable)
-- Range scan throughput
-- Write latency under compaction load
-- Heap vs off-heap memtable GC comparison
-
-**Runtime metrics (LongAdder-based):**
-- Write/read counters and error rates
-- Bloom filter hit rates and false positive ratio
-- Flush and compaction duration tracking
-- Active memtable size and SSTable count
-
-## 🛠 Tech Stack
-
-- Java 21
-- NIO / FileChannel / mmap (`MappedByteBuffer`)
-- JMH (benchmarks)
-- JUnit 5 (tests)
-- Zero runtime dependencies by design
-
-## 📚 What This Project Demonstrates
-
-- Storage engine internals (LSM-tree architecture from scratch)
-- JVM internals awareness (GC, off-heap memory, mmap behavior)
-- Write-path determinism via single-writer principle
-- Custom binary file formats with integrity checks
-- Crash recovery and durability guarantees
-- Real-world trade-off thinking (heap vs off-heap, fsync policies, bloom filter tuning)
-- Systems-level debugging mindset
-
-## 🚧 Current Status
-
-- ✅ WAL (append, fsync, CRC32, replay, truncation)
-- ✅ Memtable (on-heap + off-heap variants)
-- ✅ SSTable (custom binary format, mmap reads)
-- ✅ Bloom Filter (FNV-1a, double-hashing, serializable)
-- ✅ Sparse Index (binary search, serializable)
-- ✅ Engine Facade (NanoDB — write/read/scan/flush/recovery)
-- ✅ Write Processor (single-writer queue)
-- ✅ Crash Recovery (WAL replay + SSTable discovery)
-- ✅ Compaction (size-tiered, k-way merge, background worker)
-- ✅ TCP Server (NIO, line protocol)
-- ✅ Observability (LongAdder metrics)
-- ✅ JMH Benchmarks (latency, throughput, GC impact)
-- ✅ Comprehensive Tests (unit + integration + crash recovery)
-
-## 🚀 Quick Start
-
+### Build & Run
 ```bash
 # Build
 mvn clean package -DskipTests
 
-# Run (starts TCP server on port 9091)
+# Start TCP server (default port 9091)
 java -jar target/nanotsdb-1.0-SNAPSHOT.jar
+```
 
-# Write data
+### Example Session
+```bash
+# Ingest a data point
 echo "WRITE cpu.usage 1714000000000 72.5" | nc localhost 9091
 
-# Read data
+# Point lookup
 echo "READ cpu.usage 1714000000000" | nc localhost 9091
 
-# Range scan
+# Time-range scan
 echo "SCAN cpu.usage 1714000000000 1714000060000" | nc localhost 9091
 ```
 
-## 🧠 Why NanoTSDB Exists
+### Run Tests & Benchmarks
+```bash
+# Unit, integration, and crash-recovery tests
+mvn test
 
-**This is not a production database.**
-It is a thinking exercise in building predictable systems on the JVM — exploring the boundaries of deterministic performance, crash safety, and memory-aware design within the constraints of a managed runtime.
+# Run JMH microbenchmarks
+mvn test-compile exec:java -Dexec.mainClass="org.openjdk.jmh.Main"
+```
 
-## 📄 License
+---
+
+## Implementation Status & Engineering Roadmap
+
+### Baseline Core (`v1.0` — Completed)
+- [x] Append-only WAL with CRC32 integrity, `seqNo`, configurable `fsync`, replay, and truncation
+- [x] Pluggable `MemTable` interface with `OnHeapMemTable` and `OffHeapMemTable` variants
+- [x] Custom binary SSTable writer/reader with `mmap` zero-copy reads
+- [x] Serializable Bloom Filter (FNV-1a + double-hashing) and Sparse Index binary search
+- [x] Core `NanoDB` facade (`write`, `read`, `scan`, `flush`, `recovery`)
+- [x] Single-writer `WriteProcessor` queue & CAS-based memtable rotation
+- [x] Async Size-Tiered Compaction (STCS) with K-way merge
+- [x] Non-blocking NIO TCP ingestion server (`ServerSocketChannel` + `Selector`)
+- [x] Lock-free `LongAdder` runtime metrics
+- [x] JMH benchmark suite & comprehensive unit/integration/crash-recovery tests
+
+---
+
+### Principal Hardening Roadmap (`v2.0`)
+
+#### M1: Crash-Safe Durability & Zero-SIGSEGV `mmap`
+- [ ] Implement 1:1 segmented WAL rotation (`wal-{genId}.log`) tied to memtable generations
+- [ ] Pre-allocate WAL segments (`walSegmentSize`) and add group-commit batching for `FSYNC_EVERY_WRITE`
+- [ ] Implement append-only `MANIFEST` log (`VersionEdit` with CRC32C) and atomic `CURRENT` rename + `dir.fsync()`
+- [ ] Write SSTables atomically via `.sst.tmp` -> `fsync(file)` -> `ATOMIC_MOVE` -> `MANIFEST` commit; clean orphans on boot
+- [ ] Enforce monotonic `seqNo` tie-breaking across memtables, `SCAN` merge iterators, and compaction
+- [ ] Build `VersionSet` + `RefCountedSSTable` pinning so `mmap` unmap and file deletion occur strictly at `refCount == 0`
+- [ ] **Exit Gate:** Pass automated `kill -9` crash-monkey suite (50+ randomized kills under concurrent `WRITE`/`SCAN`/compaction) with 0 lost ACKed writes and 0 `SIGSEGV` crashes
+
+#### M2: SSTable v2 Format & Time-Series Pruning
+- [ ] Refactor SSTable into 4–16 KB compressed data blocks (Delta-of-Delta timestamps + Gorilla XOR float64 values)
+- [ ] Add per-block CRC32C verification on read (fail fast with `CorruptSSTableException` on bit-rot)
+- [ ] Store `[minTs, maxTs]` bounds and `seriesId`-keyed Bloom filters in SSTable metadata for range `SCAN` pruning
+- [ ] Implement lazy K-way merging `SCAN` iterator with `seqNo` deduplication (avoid full-result heap materialization)
+- [ ] **Exit Gate:** Ingest 10M samples across 1,000 series; verify > 4x compression ratio, > 90% SSTable skip rate on narrow-window scans, and bit-rot detection test pass
+
+#### M3: True Zero-GC Off-Heap MemTable & Backpressure
+- [ ] Build pooled off-heap `SlabAllocator` (4 MB `MemorySegment` / `DirectByteBuffer` slabs)
+- [ ] Implement `ArenaOffHeapMemTable` storing SkipList pointers (32-bit offsets) and key/value bytes entirely off-heap
+- [ ] Replace unbounded ingress queue with a pre-allocated bounded ring buffer (zero per-write command allocation)
+- [ ] Enforce `maxImmutableMemtables` cap and explicit backpressure (`BLOCK_PRODUCER` vs. `FAIL_FAST` with `ERR_BACKPRESSURE`)
+- [ ] **Exit Gate:** Profile 50k writes/sec with `async-profiler` (`-e alloc`) verifying near-zero engine heap allocation; prove flat memory under artificially throttled disk flush
+
+#### M4: TWCS, Compaction I/O Pacing & Hardened NIO Server
+- [ ] Implement `TimeWindowCompactionStrategy` (`TWCS`) with configurable `windowDuration` and `outOfOrderGraceWindow`
+- [ ] Add `O(1)` TTL retention drops via metadata-only `VersionEdit` file deletion
+- [ ] Add token-bucket `IoRateLimiter` + chunked flush pacing on compaction writes to protect WAL `fsync` latency
+- [ ] Decouple NIO `Selector` thread from read/scan worker pool and add `FLUSH`, `STATS`, `HEALTH` admin commands
+- [ ] **Exit Gate:** Sustain 40k writes/sec during active 5 GB compaction with P99.9 write latency within 2x of no-compaction baseline; drop expired windows in < 10 ms
+
+#### M5: Open-Loop Latency Harness & Systems Report
+- [ ] Build open-loop fixed-rate load generator with `HdrHistogram` (eliminating coordinated omission)
+- [ ] Run A/B matrices: G1GC vs. Generational ZGC, On-Heap vs. `ArenaOffHeapMemTable`, `mmap` vs. `pread`, STCS vs. TWCS
+- [ ] Publish reproducible P50/P99/P99.9/P99.99 latency CDFs, allocation flamegraphs, and write-amplification report
+
+---
+
+## Benchmarking Philosophy
+
+Microbenchmarks (JMH) measure isolated data-structure costs, but closed-loop tests hide **Coordinated Omission** when GC or compaction stalls slow the client down. NanoTSDB evaluates latency using both:
+
+- **JMH:** Micro-level comparisons (Bloom filter lookup, Gorilla codec throughput, SkipList put/get, `mmap` vs. `pread`).
+- **Open-Loop HdrHistogram Suite (`v2.0`):** Fixed arrival-rate ingestion measuring true end-to-end P50–P99.99 write and read latency across sustained flush and compaction windows.
+
+---
+
+## License
 
 MIT
